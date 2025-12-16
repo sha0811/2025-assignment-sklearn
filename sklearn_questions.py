@@ -59,6 +59,7 @@ from sklearn.model_selection import BaseCrossValidator
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
 from sklearn.metrics.pairwise import pairwise_distances
+from sklearn.utils.multiclass import type_of_target
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
@@ -82,6 +83,18 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         self : instance of KNearestNeighbors
             The current instance of the classifier
         """
+        X, y = validate_data(self, X, y, ensure_2d=True, dtype="numeric")
+
+        target_type = type_of_target(y)
+        if target_type == "continuous":
+            raise ValueError(
+                "Unknown label type: continuous. "
+                "This classifier expects discrete labels."
+            )
+
+        self.X_train_ = X
+        self.y_train_ = y
+        self.classes_ = np.unique(y)
         return self
 
     def predict(self, X):
@@ -97,7 +110,18 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-        y_pred = np.zeros(X.shape[0])
+        check_is_fitted(self)
+
+        X = validate_data(self, X, reset=False)
+        y_pred = np.empty(X.shape[0], dtype=self.y_train_.dtype)
+        dist = pairwise_distances(X, self.X_train_)
+        idx = np.argsort(dist, axis=1)[:, : self.n_neighbors]
+        neigh = self.y_train_[idx]
+
+        for i, row in enumerate(neigh):
+            values, counts = np.unique(row, return_counts=True)
+            y_pred[i] = values[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
@@ -115,7 +139,7 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
-        return 0.
+        return np.mean(self.predict(X) == y)
 
 
 class MonthlySplit(BaseCrossValidator):
@@ -155,7 +179,12 @@ class MonthlySplit(BaseCrossValidator):
         n_splits : int
             The number of splits.
         """
-        return 0
+        if self.time_col == "index":
+            time = X.index.to_series()
+        else:
+            time = X[self.time_col]
+
+        return time.dt.to_period("M").nunique() - 1
 
     def split(self, X, y, groups=None):
         """Generate indices to split data into training and test set.
@@ -177,12 +206,33 @@ class MonthlySplit(BaseCrossValidator):
         idx_test : ndarray
             The testing set indices for that split.
         """
+        if self.time_col == "index":
+            time = X.index.to_series()
 
-        n_samples = X.shape[0]
+        else:
+            time = X[self.time_col]
+
+        if not pd.api.types.is_datetime64_any_dtype(time):
+            raise ValueError("time column must be datetime")
+
+        months_sorted = (
+            time
+            .dt.to_period("M")
+            .drop_duplicates()
+            .sort_values()
+            .to_numpy()
+        )
         n_splits = self.get_n_splits(X, y, groups)
+        idx = np.arange(X.shape[0])
         for i in range(n_splits):
-            idx_train = range(n_samples)
-            idx_test = range(n_samples)
+            month_train = months_sorted[i]
+            month_test = months_sorted[i + 1]
+            idx_train = idx[
+                time.dt.to_period("M") == month_train
+            ]
+            idx_test = idx[
+                time.dt.to_period("M") == month_test
+            ]
             yield (
                 idx_train, idx_test
             )
